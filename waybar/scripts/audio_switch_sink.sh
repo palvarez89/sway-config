@@ -16,9 +16,8 @@ default_sink_id=$(echo "$dump" | jq -r --arg name "$default_sink_name" '
   ."object.id"
 ')
 
-# === Collect all other AVAILABLE playback sinks (exclude current) ===
-other_sinks=$(echo "$dump" | jq -r --argjson cur "$default_sink_id" '
-  # Map "device_id:card_profile_device" -> list of availability states
+# === Collect all AVAILABLE playback sinks ===
+sinks=$(echo "$dump" | jq -r --argjson cur "${default_sink_id:-null}" '
   (
     [ .[]
       | select(.type == "PipeWire:Interface:Device")
@@ -38,24 +37,34 @@ other_sinks=$(echo "$dump" | jq -r --argjson cur "$default_sink_id" '
   | select(.type == "PipeWire:Interface:Node")
   | .info.props
   | select(."media.class" == "Audio/Sink")
-  | select(."object.id" != $cur)
   | (if ."device.id" != null and ."card.profile.device" != null then
        $route_avail["\(."device.id"):\(."card.profile.device")"]
      else
        null
      end) as $avail_list
-  # Keep if no route info exists (virtual sinks) or at least one route is not "no"
   | select($avail_list == null or ($avail_list | any(. != "no")))
-  | "\(.["object.id"]) \(.["node.nick"] // .["media.name"] // .["node.description"] // .["device.description"] // .["node.name"])"
+  | (."node.nick" // ."media.name" // ."node.description" // ."device.description" // ."node.name") as $label
+  | if ."object.id" == $cur then
+      "\(."object.id")  ▶ \($label)  [CURRENT]"
+    else
+      "\(."object.id")    \($label)"
+    end
 ')
 
-if [ -z "$other_sinks" ]; then
-    notify-send "No other available audio sinks found" -t 2000
+if [ -z "$sinks" ]; then
+    notify-send "No available audio sinks found" -t 2000
     exit 0
 fi
 
+# === Find 0-based row index of active sink for rofi -a highlighting ===
+active_index=$(printf '%s\n' "$sinks" | awk -v id="$default_sink_id" '$1 == id { print NR - 1; exit }')
+
 # === Present choices via rofi ===
-selection=$(printf '%s\n' "$other_sinks" | rofi -dmenu -p "Select Audio Output")
+if [ -n "$active_index" ]; then
+    selection=$(printf '%s\n' "$sinks" | rofi -dmenu -p "Select Audio Output" -a "$active_index")
+else
+    selection=$(printf '%s\n' "$sinks" | rofi -dmenu -p "Select Audio Output")
+fi
 
 # === Handle cancel ===
 if [ -z "$selection" ]; then
@@ -65,30 +74,43 @@ fi
 # === Extract selected ID ===
 selection_id=$(echo "$selection" | awk '{print $1}')
 
+# === Do nothing if already selected ===
+if [ "$selection_id" = "$default_sink_id" ]; then
+    exit 0
+fi
+
+# === Look up target node name and friendly label from cached dump ===
+target_sink_name=$(echo "$dump" | jq -r --argjson id "$selection_id" '
+  .[] | select(.type == "PipeWire:Interface:Node") |
+  .info.props | select(."object.id" == $id) |
+  ."node.name"
+')
+
+target_sink_nick=$(echo "$dump" | jq -r --argjson id "$selection_id" '
+  .[] | select(.type == "PipeWire:Interface:Node") |
+  .info.props | select(."object.id" == $id) |
+  (."node.nick" // ."media.name" // ."node.description" // ."device.description" // ."node.name")
+')
+
 # === Change default sink ===
 wpctl set-default "$selection_id"
 
-# === Verify change ===
-new_sink_json=$(pw-metadata 0 'default.audio.sink' | sed -n "s/.* value:'\(.*\)' type.*/\1/p")
-new_sink_name=$(echo "$new_sink_json" | jq -r '.name')
+# === Poll pw-metadata until the change settles (up to 1s) ===
+switched=0
+i=0
+while [ "$i" -lt 10 ]; do
+    new_sink_name=$(pw-metadata 0 'default.audio.sink' | sed -n "s/.* value:'\(.*\)' type.*/\1/p" | jq -r '.name')
+    if [ "$new_sink_name" = "$target_sink_name" ]; then
+        switched=1
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
 
-new_dump=$(pw-dump)
-new_sink_id=$(echo "$new_dump" | jq -r --arg name "$new_sink_name" '
-  .[] | select(.type == "PipeWire:Interface:Node") |
-  .info.props | select(."node.name" == $name) |
-  ."object.id"
-')
-
-if [ "$new_sink_id" != "$selection_id" ]; then
+if [ "$switched" -ne 1 ]; then
     notify-send "Failed to change audio sink" -u critical -t 2000
     exit 1
 fi
 
-# === Get friendly name for notification ===
-new_sink_nick=$(echo "$new_dump" | jq -r --arg name "$new_sink_name" '
-  .[] | select(.type == "PipeWire:Interface:Node") |
-  .info.props | select(."node.name" == $name) |
-  (."node.nick" // ."media.name" // ."node.description" // ."device.description" // $name)
-')
-
-notify-send "Changed default audio sink to $new_sink_nick" -t 2000
+notify-send "Changed default audio sink to $target_sink_nick" -t 2000
