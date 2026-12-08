@@ -102,7 +102,7 @@ in
 
   xdg.desktopEntries.slackpwa = {
     name = "Slack (PWA)";
-    exec = "google-chrome-stable --app=https://app.slack.com/client/";
+    exec = "google-chrome-stable --profile-directory=Default --app=https://app.slack.com/client/";
     terminal = false;
     categories = [ "Network" "InstantMessaging" ];
   };
